@@ -87,6 +87,14 @@ impl Encoder {
         }
     }
 
+    #[cfg(feature = "server")]
+    pub(super) fn remaining_length(&self) -> Option<u64> {
+        match self.kind {
+            Kind::Length(len) => Some(len),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_eof(&self) -> bool {
         matches!(self.kind, Kind::Length(0))
     }

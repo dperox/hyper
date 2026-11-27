@@ -49,7 +49,7 @@ where
 {
     pub(crate) fn new(io: I) -> Conn<I, B, T> {
         Conn {
-            io: Buffered::new(io),
+            io: Buffered::new(io, T::is_server()),
             state: State {
                 allow_half_close: false,
                 cached_headers: None,
@@ -799,6 +799,34 @@ where
 
         self.state.writing = state;
         Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn direct_body_length(&self) -> Option<u64> {
+        match &self.state.writing {
+            Writing::Body(encoder) => encoder.remaining_length(),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn poll_flush_direct_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.poll_flush_now(cx)
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn finish_direct_body(&mut self, written: u64) -> crate::Result<()> {
+        match &self.state.writing {
+            Writing::Body(encoder) if encoder.remaining_length() == Some(written) => {
+                self.state.writing = if encoder.is_last() {
+                    Writing::Closed
+                } else {
+                    Writing::KeepAlive
+                };
+                Ok(())
+            }
+            _ => Err(crate::Error::new_body_write_aborted()),
+        }
     }
 
     pub(crate) fn end_body(&mut self) -> crate::Result<()> {

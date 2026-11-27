@@ -49,6 +49,13 @@ use std::collections::HashMap;
 #[cfg(feature = "http2")]
 use std::fmt;
 
+#[cfg(all(feature = "http1", feature = "server"))]
+mod direct_body;
+#[cfg(all(feature = "http1", feature = "server"))]
+pub use direct_body::Http1DirectBody;
+#[cfg(all(feature = "http1", feature = "server"))]
+pub(crate) use direct_body::DirectTransfer;
+
 #[cfg(any(feature = "http1", feature = "ffi"))]
 mod h1_reason_phrase;
 #[cfg(any(feature = "http1", feature = "ffi"))]

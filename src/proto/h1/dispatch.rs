@@ -25,6 +25,8 @@ pub(crate) struct Dispatcher<D, Bs: Body, I, T> {
     body_tx: SenderDropGuard,
     body_rx: Pin<Box<Option<Bs>>>,
     is_closing: bool,
+    #[cfg(feature = "server")]
+    direct_body: Option<Box<crate::ext::DirectTransfer>>,
     pending_result: Option<crate::Result<Dispatched>>,
 }
 
@@ -88,6 +90,8 @@ where
             body_tx: SenderDropGuard::none(),
             body_rx: Box::pin(None),
             is_closing: false,
+            #[cfg(feature = "server")]
+            direct_body: None,
             pending_result: None,
         }
     }
@@ -376,13 +380,63 @@ where
         loop {
             if self.is_closing {
                 return Poll::Ready(Ok(()));
-            } else if self.body_rx.is_none()
-                && self.conn.can_write_head()
-                && self.dispatch.should_poll()
-            {
+            }
+            #[cfg(feature = "server")]
+            if let Some(transfer) = self.direct_body.as_mut() {
+                if !transfer.headers_flushed {
+                    ready!(self.conn.poll_flush_direct_head(cx))
+                        .map_err(crate::Error::new_body_write)?;
+                    transfer.headers_flushed = true;
+                }
+                let written = ready!(transfer.future.as_mut().poll(cx))
+                    .map_err(crate::Error::new_body_write)?;
+                self.conn.finish_direct_body(written)?;
+                self.direct_body = None;
+                self.body_rx.set(None);
+                continue;
+            }
+            if self.body_rx.is_none() && self.conn.can_write_head() && self.dispatch.should_poll() {
                 if let Some(msg) = ready!(Pin::new(&mut self.dispatch).poll_msg(cx)) {
                     let (head, body) = msg.map_err(crate::Error::new_user_service)?;
 
+                    #[cfg(feature = "server")]
+                    let mut head = head;
+                    #[cfg(feature = "server")]
+                    if T::should_read_first() {
+                        if let Some(direct) =
+                            head.extensions.remove::<crate::ext::Http1DirectBody>()
+                        {
+                            let transfer = direct
+                                .take()
+                                .ok_or_else(crate::Error::new_body_write_aborted)?;
+                            let length = transfer.length;
+                            let mut lengths =
+                                head.headers.get_all(http::header::CONTENT_LENGTH).iter();
+                            if lengths
+                                .next()
+                                .and_then(crate::headers::content_length_parse)
+                                != Some(length)
+                                || lengths.next().is_some()
+                                || head.headers.contains_key(http::header::TRANSFER_ENCODING)
+                            {
+                                return Poll::Ready(Err(crate::Error::new_user_header()));
+                            }
+                            self.conn.write_head(head, Some(BodyLength::Known(length)));
+                            // HEAD, 204, 304, and upgrades suppress the body in the encoder.
+                            if self.conn.can_write_body() {
+                                if self.conn.direct_body_length() != Some(length) {
+                                    return Poll::Ready(
+                                        Err(crate::Error::new_body_write_aborted()),
+                                    );
+                                }
+                                // Retain the body while the write is outstanding, including when
+                                // the peer has finished sending its requests.
+                                self.body_rx.set(Some(body));
+                                self.direct_body = Some(transfer);
+                            }
+                            continue;
+                        }
+                    }
                     let body_type = if body.is_end_stream() {
                         self.body_rx.set(None);
                         None
@@ -467,6 +521,12 @@ where
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
+        // poll_write drives both the forced header flush and the transfer. When
+        // it is pending its waker owns the next write, including across yields.
+        #[cfg(feature = "server")]
+        if self.direct_body.is_some() {
+            return Poll::Pending;
+        }
         self.conn.poll_flush(cx).map_err(|err| {
             debug!("error writing: {}", err);
             crate::Error::new_body_write(err)

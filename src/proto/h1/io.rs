@@ -29,6 +29,10 @@ pub(crate) const DEFAULT_MAX_BUFFER_SIZE: usize = 8192 + 4096 * 100;
 /// forces a flush if the queue gets this big.
 const MAX_BUF_LIST_BUFFERS: usize = 16;
 
+// Most HTTP/1 requests and response heads are small. Grow on demand for larger messages.
+const SERVER_INITIAL_READ: usize = 1024;
+const SERVER_INITIAL_WRITE: usize = 512;
+
 pub(crate) struct Buffered<T, B> {
     flush_pipeline: bool,
     io: T,
@@ -56,20 +60,25 @@ where
     T: Read + Write + Unpin,
     B: Buf,
 {
-    pub(crate) fn new(io: T) -> Buffered<T, B> {
+    pub(crate) fn new(io: T, server: bool) -> Buffered<T, B> {
         let strategy = if io.is_write_vectored() {
             WriteStrategy::Queue
         } else {
             WriteStrategy::Flatten
         };
-        let write_buf = WriteBuf::new(strategy);
+        let (read_size, write_size) = if server {
+            (SERVER_INITIAL_READ, SERVER_INITIAL_WRITE)
+        } else {
+            (INIT_BUFFER_SIZE, INIT_BUFFER_SIZE)
+        };
+        let write_buf = WriteBuf::new(strategy, write_size);
         Buffered {
             flush_pipeline: false,
             io,
             partial_len: None,
             read_blocked: false,
             read_buf: BytesMut::with_capacity(0),
-            read_buf_strategy: ReadStrategy::default(),
+            read_buf_strategy: ReadStrategy::adaptive(read_size, DEFAULT_MAX_BUFFER_SIZE),
             write_buf,
         }
     }
@@ -88,7 +97,7 @@ where
             max >= MINIMUM_MAX_BUFFER_SIZE,
             "The max_buf_size cannot be smaller than {MINIMUM_MAX_BUFFER_SIZE}.",
         );
-        self.read_buf_strategy = ReadStrategy::with_max(max);
+        self.read_buf_strategy = ReadStrategy::adaptive(INIT_BUFFER_SIZE, max);
         self.write_buf.max_buf_size = max;
     }
 
@@ -277,8 +286,13 @@ where
 
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.flush_pipeline && !self.read_buf.is_empty() {
-            Poll::Ready(Ok(()))
-        } else if self.write_buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        self.poll_flush_now(cx)
+    }
+
+    pub(super) fn poll_flush_now(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.write_buf.remaining() == 0 {
             Pin::new(&mut self.io).poll_flush(cx)
         } else {
             if let WriteStrategy::Flatten = self.write_buf.strategy {
@@ -387,6 +401,7 @@ where
 #[derive(Clone, Copy, Debug)]
 enum ReadStrategy {
     Adaptive {
+        min: usize,
         decrease_now: bool,
         next: usize,
         max: usize,
@@ -396,10 +411,11 @@ enum ReadStrategy {
 }
 
 impl ReadStrategy {
-    fn with_max(max: usize) -> ReadStrategy {
+    fn adaptive(min: usize, max: usize) -> ReadStrategy {
         ReadStrategy::Adaptive {
             decrease_now: false,
-            next: INIT_BUFFER_SIZE,
+            min,
+            next: min,
             max,
         }
     }
@@ -426,6 +442,7 @@ impl ReadStrategy {
         match self {
             ReadStrategy::Adaptive {
                 decrease_now,
+                min,
                 next,
                 max,
                 ..
@@ -437,7 +454,7 @@ impl ReadStrategy {
                     let decr_to = prev_power_of_two(*next);
                     if bytes_read < decr_to {
                         if *decrease_now {
-                            *next = cmp::max(decr_to, INIT_BUFFER_SIZE);
+                            *next = cmp::max(decr_to, *min);
                             *decrease_now = false;
                         } else {
                             // Decreasing is a two "record" process.
@@ -468,9 +485,10 @@ fn prev_power_of_two(n: usize) -> usize {
     (usize::MAX >> (n.leading_zeros() + 2)) + 1
 }
 
+#[cfg(test)]
 impl Default for ReadStrategy {
     fn default() -> ReadStrategy {
-        ReadStrategy::with_max(DEFAULT_MAX_BUFFER_SIZE)
+        ReadStrategy::adaptive(INIT_BUFFER_SIZE, DEFAULT_MAX_BUFFER_SIZE)
     }
 }
 
@@ -550,9 +568,9 @@ pub(super) struct WriteBuf<B> {
 }
 
 impl<B: Buf> WriteBuf<B> {
-    fn new(strategy: WriteStrategy) -> WriteBuf<B> {
+    fn new(strategy: WriteStrategy, capacity: usize) -> WriteBuf<B> {
         WriteBuf {
-            headers: Cursor::new(Vec::with_capacity(INIT_BUFFER_SIZE)),
+            headers: Cursor::new(Vec::with_capacity(capacity)),
             max_buf_size: DEFAULT_MAX_BUFFER_SIZE,
             queue: BufList::new(),
             strategy,
@@ -711,7 +729,7 @@ mod tests {
             .wait(Duration::from_secs(1))
             .build();
 
-        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock), false);
 
         // We expect a `parse` to be not ready, and so can't await it directly.
         // Rather, this `poll_fn` will wrap the `Poll` result.
@@ -800,6 +818,30 @@ mod tests {
     }
 
     #[test]
+    fn server_buffers_grow_to_existing_limits() {
+        for (server, read, write) in [
+            (true, SERVER_INITIAL_READ, SERVER_INITIAL_WRITE),
+            (false, INIT_BUFFER_SIZE, INIT_BUFFER_SIZE),
+        ] {
+            let mock = Compat::new(Mock::new().build());
+            let buffered = Buffered::<_, Cursor<Vec<u8>>>::new(mock, server);
+            assert_eq!(buffered.write_buf.headers.bytes.capacity(), write);
+            let mut strategy = buffered.read_buf_strategy;
+            assert_eq!(strategy.next(), read);
+            assert_eq!(strategy.max(), DEFAULT_MAX_BUFFER_SIZE);
+            while strategy.next() < strategy.max() {
+                strategy.record(strategy.next());
+            }
+            assert_eq!(strategy.next(), DEFAULT_MAX_BUFFER_SIZE);
+            while strategy.next() > read {
+                strategy.record(1);
+                strategy.record(1);
+            }
+            assert_eq!(strategy.next(), read);
+        }
+    }
+
+    #[test]
     fn read_strategy_adaptive_stays_the_same() {
         let mut strategy = ReadStrategy::default();
         strategy.record(8192);
@@ -823,7 +865,7 @@ mod tests {
     #[test]
     fn read_strategy_adaptive_max_fuzz() {
         fn fuzz(max: usize) {
-            let mut strategy = ReadStrategy::with_max(max);
+            let mut strategy = ReadStrategy::adaptive(INIT_BUFFER_SIZE, max);
             while strategy.next() < max {
                 strategy.record(usize::MAX);
             }
@@ -854,7 +896,7 @@ mod tests {
     #[cfg(debug_assertions)] // needs to trigger a debug_assert
     fn write_buf_requires_non_empty_bufs() {
         let mock = Mock::new().build();
-        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock), false);
 
         buffered.buffer(Cursor::new(Vec::new()));
     }
@@ -889,7 +931,7 @@ mod tests {
 
         let mock = Mock::new().write(b"hello world, it's hyper!").build();
 
-        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock), false);
         buffered.write_buf.set_strategy(WriteStrategy::Flatten);
 
         buffered.headers_buf().extend(b"hello ");
@@ -907,7 +949,7 @@ mod tests {
 
         let b = |s: &str| Cursor::new(s.as_bytes().to_vec());
 
-        let mut write_buf = WriteBuf::<Cursor<Vec<u8>>>::new(WriteStrategy::Flatten);
+        let mut write_buf = WriteBuf::<Cursor<Vec<u8>>>::new(WriteStrategy::Flatten, INIT_BUFFER_SIZE);
 
         write_buf.buffer(b("hello "));
         write_buf.buffer(b("world, "));
@@ -948,7 +990,7 @@ mod tests {
             .write(b"hyper!")
             .build();
 
-        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock), false);
         buffered.write_buf.set_strategy(WriteStrategy::Queue);
 
         // we have 4 buffers, and vec IO disabled, but explicitly said
